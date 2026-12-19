@@ -1,0 +1,260 @@
+"""Plan, collect and validate independent WebGen-Bench pilot interpretations."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import hashlib
+import json
+import os
+import subprocess
+import urllib.request
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, StringConstraints
+
+from spec_uncertainty.config import Settings
+
+Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+Record = dict[str, Any]
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class Function(StrictModel):
+    name: Text
+    behavior: Text
+
+
+class Interpretation(StrictModel):
+    entities: list[Text]
+    functions: list[Function]
+    screens: list[Text]
+    assumptions: list[Text]
+
+
+class Protocol(StrictModel):
+    endpoint: Literal["https://api.duckduck.cloud/v1/chat/completions"]
+    family: Literal["qwen", "gpt"]
+    model: Text
+    temperature: float
+    max_tokens: int
+    seeds: list[int]
+    system: Text
+
+
+def encode(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, allow_nan=False)
+
+
+def sha(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def unique(pairs: list[tuple[str, Any]]) -> Record:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate JSON key")
+    return obj
+
+
+def parse(reply: Record) -> Record:
+    choices = reply["choices"]
+    if len(choices) != 1 or choices[0]["finish_reason"] != "stop":
+        raise ValueError("Expected one complete response")
+    raw = json.loads(choices[0]["message"]["content"], object_pairs_hook=unique)
+    return Interpretation.model_validate(raw).model_dump()
+
+
+def plan(folder: Path, cfg: Protocol) -> list[Record]:
+    tasks = json.loads((folder / "tasks.json").read_bytes())
+    manual = (folder / "manual.json").read_bytes()
+    labels = json.loads(manual)
+    ids = ["000030", "000039", "000057"]
+    if [t["id"] for t in tasks] != ids or [t["id"] for t in labels] != ids:
+        raise ValueError("Unexpected task IDs or order")
+    if cfg.seeds != list(range(1, 6)) or not 0 <= cfg.temperature <= 2 or cfg.max_tokens < 1:
+        raise ValueError("Invalid protocol")
+    system = cfg.system + "\nJSON Schema:\n" + encode(Interpretation.model_json_schema())
+    jobs = []
+    for task, row in zip(tasks, labels, strict=True):
+        original = task["instruction"]
+        if not row["finished"] or row["since"] is not None or not row["branches"]:
+            raise ValueError("Incomplete human annotation")
+        if any(b["place"] not in original for b in row["branches"]):
+            raise ValueError("Unknown source anchor")
+        if len(original.split()) != task["word_count"]:
+            raise ValueError("Task length changed")
+        for seed in cfg.seeds:
+            request = {
+                "model": cfg.model,
+                "temperature": cfg.temperature,
+                "max_tokens": cfg.max_tokens,
+                "seed": seed,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": original},
+                ],
+            }
+            jobs.append(
+                dict(
+                    id=task["id"],
+                    seed=seed,
+                    manual_sha256=sha(manual),
+                    endpoint=cfg.endpoint,
+                    request=request,
+                )
+            )
+    return jobs
+
+
+def append(path: Path, row: Record) -> None:
+    with path.open("a", encoding="utf-8", newline="\n") as out:
+        out.write(encode(row) + "\n")
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def remaining(path: Path, jobs: list[Record]) -> list[Record]:
+    pending = {(j["id"], j["seed"]): j for j in jobs}
+    models = set()
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            row = json.loads(line, object_pairs_hook=unique)
+            job = pending.pop((row["id"], row["seed"]), None)
+            if job is None or any(row[k] != v for k, v in job.items()):
+                raise ValueError("Duplicate or incompatible run. Check protocol and inputs.")
+            if parse(row["response"]) != row["parsed"]:
+                raise ValueError("Parsed data differs from raw response")
+            models.add(row["response"].get("model"))
+    if len(models) > 1:
+        raise ValueError("Provider returned different models. Review the series.")
+    return list(pending.values())
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def query(job: Record, key: str) -> Record:
+    request = urllib.request.Request(
+        job["endpoint"],
+        data=encode(job["request"]).encode(),
+        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+    )
+    with urllib.request.build_opener(NoRedirect()).open(request, timeout=180) as response:
+        result: Record = json.load(response)
+    return result
+
+
+def collect(path: Path, jobs: list[Record], key: str, run_id: str, commit: str) -> None:
+    for job in remaining(path, jobs):
+        print(job["id"], "seed", job["seed"], flush=True)
+        record = dict(job, run_id=run_id, commit=commit, timestamp=datetime.now(UTC).isoformat())
+        try:
+            response = query(job, key)
+            record["response"] = response
+            record["parsed"] = parse(response)
+        except (ValueError, KeyError, TypeError, IndexError, OSError, AttributeError) as err:
+            record.pop("parsed", None)
+            record["error"] = type(err).__name__
+            record["http_status"] = getattr(err, "code", None)
+            append(path.with_suffix(".failed.jsonl"), record)
+            raise SystemExit("Stopped. Inspect the failed log before restarting.") from None
+        append(path, record)
+        remaining(path, jobs)
+
+
+def live(
+    settings: Settings, cfg: Protocol, config: Path, path: Path, jobs: list[Record], pr: int
+) -> None:
+    import mlflow
+
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=normal"]):
+        raise SystemExit("Use a clean committed checkout for collection.")
+    print(cfg.endpoint, cfg.model, "temperature", cfg.temperature, "max_tokens", cfg.max_tokens)
+    if input("Requests can incur charges. Type yes to proceed: ") != "yes":
+        return
+    key = os.getenv("LITELLM_API_KEY") or getpass.getpass("LITELLM_API_KEY: ")
+    if not key.strip():
+        raise SystemExit("Missing key")
+    branch = subprocess.check_output(["git", "branch", "--show-current"], text=True).strip()
+    mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
+    mlflow.set_experiment(settings.mlflow_experiment_name + "/webgen")
+    with mlflow.start_run(
+        run_name=f"{branch}-{cfg.family}",
+        description=(
+            "Independent interpretations of three WebGen-Bench tasks with fixed inputs and schema."
+        ),
+    ) as run:
+        mlflow.set_tags(
+            dict(
+                stage="baseline",
+                dataset="WebGen-Bench/test",
+                model_family=cfg.family,
+                pr=str(pr),
+                commit=commit,
+            )
+        )
+        mlflow.log_params(
+            dict(
+                model=cfg.model,
+                temperature=cfg.temperature,
+                seeds=cfg.seeds,
+                max_tokens=cfg.max_tokens,
+                config=str(config),
+                protocol_sha256=sha(encode(jobs).encode()),
+            )
+        )
+        mlflow.log_artifact(str(config))
+        mlflow.log_dict(Interpretation.model_json_schema(), "schema.json")
+        before = len(remaining(path, jobs))
+        print("MLflow", run.info.run_id)
+        try:
+            collect(path, jobs, key, str(run.info.run_id), commit)
+        finally:
+            after = len(remaining(path, jobs))
+            mlflow.log_metrics(
+                dict(valid_this_run=before - after, valid_total=len(jobs) - after, remaining=after)
+            )
+
+
+def main() -> None:
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("step", choices=["plan", "collect", "verify"])
+    cli.add_argument("--config", type=Path, default=Path("configs/webgen-qwen.json"))
+    cli.add_argument("--pr", type=int)
+    args = cli.parse_args()
+    settings = Settings()
+    cfg = Protocol.model_validate_json(args.config.read_bytes())
+    folder = settings.data_dir / "pilot"
+    jobs = plan(folder, cfg)
+    path = folder / "runs" / f"{cfg.family}.jsonl"
+    left = remaining(path, jobs)
+    print(cfg.model, "valid", len(jobs) - len(left), "pending", len(left))
+    if args.step == "plan":
+        preview = folder / f"plan-{cfg.family}.jsonl"
+        preview.write_text("".join(encode(j) + "\n" for j in jobs), encoding="utf-8")
+        print(preview, sha(encode(jobs).encode()))
+    elif args.step == "verify" and left:
+        raise SystemExit("Incomplete series")
+    elif args.step == "collect" and left:
+        if not args.pr or args.pr < 1:
+            cli.error("Supply the experiment PR number with --pr")
+        path.parent.mkdir(exist_ok=True)
+        lock = path.with_suffix(".lock")
+        lock.touch(exist_ok=False)
+        try:
+            live(settings, cfg, args.config, path, jobs, args.pr)
+        finally:
+            lock.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()
