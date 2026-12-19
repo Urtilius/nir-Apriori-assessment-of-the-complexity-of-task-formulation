@@ -180,3 +180,92 @@ def test_series_input_drift(tmp_path: Path, jobs: list[w.Record]) -> None:
     with pytest.raises(ValueError, match="manual.json"):
         w.series_inputs(tmp_path, cfg, 8192)
     assert (folder / "manual.json").read_bytes() == frozen
+
+
+def packet(text: str, reason: str | None = None) -> str:
+    choice = dict(index=0, delta=dict(content=text), finish_reason=reason)
+    return "data: " + w.encode(dict(model="mock", choices=[choice]))
+
+
+def test_streaming_sdk(
+    tmp_path: Path, jobs: list[w.Record], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = w.Protocol.model_validate_json((CONFIG / "webgen-qwen.json").read_bytes())
+    cfg = base.model_copy(update={"stream": True})
+    folder, cfg = w.series_inputs(tmp_path, cfg, 8192)
+    assert folder.name == "series-8192-stream"
+    stream_jobs = w.plan(folder, cfg)
+    expected = jobs[9]["request"] | {
+        "max_tokens": 8192,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    assert stream_jobs[9]["request"] == expected
+    visible = GOOD.replace("Item", "Домен")
+    frames = [
+        ": ping",
+        'data: {"choices":[{"index":0,"delta":{"reasoning":"ignored"}}]}',
+        packet(visible[:15]),
+        packet(visible[15:]),
+        packet("", "stop"),
+        'data: {"choices":[],"usage":{"completion_tokens":54}}',
+        "data: [DONE]",
+    ]
+    wire = ("\r\n\r\n".join(frames) + "\r\n\r\n").encode()
+    calls = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=iter(wire[i : i + 7] for i in range(0, len(wire), 7)),
+        )
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda self, req: respond(req))
+    path = folder / "qwen.jsonl"
+    for _ in range(2):
+        w.collect(path, stream_jobs, "offline", "test-run", "local", only="000039:5")
+    assert calls == [expected]
+    row = json.loads(path.read_bytes())
+    assert row["parsed"] == json.loads(visible)
+    assert row["response"]["usage"]["completion_tokens"] == 54
+    assert "ignored" not in path.read_text(encoding="utf-8")
+    assert len(w.remaining(path, stream_jobs)) == 14
+
+
+@pytest.mark.parametrize(
+    "frames",
+    [
+        [packet(GOOD, "stop"), ""],
+        [packet(GOOD), "", "data: [DONE]", ""],
+        [packet(GOOD, "stop"), "", 'data: {"error":"interrupted"}', "", "data: [DONE]", ""],
+        [packet(GOOD, "stop"), "", packet("extra"), "", "data: [DONE]", ""],
+        [packet(GOOD, "stop"), "", "event: error", "", "data: [DONE]", ""],
+    ],
+)
+def test_reject_incomplete_stream(frames: list[str]) -> None:
+    with pytest.raises(w.IncompleteStreamError):
+        w.assemble(frames)
+
+
+def test_stream_length_is_not_accepted() -> None:
+    reply = w.assemble([packet(GOOD, "length"), "", "data: [DONE]", ""])
+    with pytest.raises(ValueError):
+        w.parse(reply)
+    assert w.failure_info(ValueError(), reply)["finish_reason"] == "length"
+
+
+def test_stream_524(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, jobs: list[w.Record]) -> None:
+    cfg = w.Protocol.model_validate_json((CONFIG / "webgen-qwen.json").read_bytes())
+    jobs = w.plan(tmp_path, cfg.model_copy(update={"stream": True}))
+    handler = Mock(return_value=httpx.Response(524, text="sensitive gateway error"))
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handler)
+    path = tmp_path / "qwen.jsonl"
+    with pytest.raises(SystemExit) as exc:
+        w.collect(path, jobs, "offline", "test", "test", only="000039:5")
+    assert not path.exists()
+    assert handler.call_count == 1
+    log = path.with_suffix(".failed.jsonl").read_text()
+    assert json.loads(log)["http_status"] == 524
+    assert "sensitive gateway error" not in log + str(exc.value)

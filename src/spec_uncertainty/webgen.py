@@ -9,8 +9,10 @@ import json
 import os
 import subprocess
 import warnings
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic
 from typing import Annotated, Any, Literal
 
 import httpx
@@ -47,6 +49,7 @@ class Protocol(StrictModel):
     max_tokens: int
     seeds: list[int]
     system: Text
+    stream: bool = False
 
 
 def encode(obj: Any) -> str:
@@ -102,6 +105,9 @@ def plan(folder: Path, cfg: Protocol) -> list[Record]:
                     {"role": "user", "content": original},
                 ],
             }
+            if cfg.stream:
+                request["stream"] = True
+                request["stream_options"] = {"include_usage": True}
             jobs.append(
                 dict(
                     id=task["id"],
@@ -140,11 +146,13 @@ def remaining(path: Path, jobs: list[Record]) -> list[Record]:
 
 def series_inputs(root: Path, cfg: Protocol, tokens: int | None) -> tuple[Path, Protocol]:
     """Freeze source inputs in a separate directory without copying results."""
-    if tokens is None:
+    if tokens is None and not cfg.stream:
         return root, cfg
+    if tokens is None:
+        tokens = cfg.max_tokens
     if tokens < 1:
         raise ValueError("Token limit must be positive")
-    folder = root / f"series-{tokens}"
+    folder = root / (f"series-{tokens}" + ("-stream" if cfg.stream else ""))
     folder.mkdir(exist_ok=True)
     for name in ("tasks.json", "manual.json"):
         source = (root / name).read_bytes()
@@ -167,12 +175,86 @@ def select_pending(
     return [j for j in pending if f"{j['id']}:{j['seed']}" == only]
 
 
+class IncompleteStreamError(ValueError):
+    """The provider did not send a complete sequence of events."""
+
+
+def events(lines: Iterable[str]) -> Iterator[str]:
+    """Collect SSE data fields, ignoring comments and keep-alive lines."""
+    data: list[str] = []
+    for line in lines:
+        if not line:
+            if data:
+                yield "\n".join(data)
+                data.clear()
+        elif line.startswith("data:"):
+            data.append(line[5:].removeprefix(" "))
+        elif line.startswith("event:") and line[6:].strip() == "error":
+            raise IncompleteStreamError("Server error event")
+    if data:
+        yield "\n".join(data)
+
+
+def assemble(lines: Iterable[str]) -> Record:
+    """Keep the visible answer and metadata. Never treat EOF as a successful completion."""
+    result: Record = {}
+    parts: list[str] = []
+    finish: str | None = None
+    for event in events(lines):
+        if event.strip() == "[DONE]":
+            if not finish:
+                raise IncompleteStreamError("Missing finish reason")
+            result["choices"] = [
+                dict(
+                    index=0,
+                    finish_reason=finish,
+                    message=dict(role="assistant", content="".join(parts)),
+                )
+            ]
+            return result
+        chunk = json.loads(event, object_pairs_hook=unique)
+        if not isinstance(chunk, dict) or chunk.get("error") is not None:
+            raise IncompleteStreamError("Invalid response event")
+        for field in ("model", "id", "created", "system_fingerprint", "usage"):
+            if chunk.get(field) is not None:
+                if field == "model" and field in result and result[field] != chunk[field]:
+                    raise IncompleteStreamError("Model changed")
+                result[field] = chunk[field]
+        choices = chunk.get("choices", [])
+        if not isinstance(choices, list) or len(choices) > 1:
+            raise IncompleteStreamError("Unexpected choices")
+        if not choices:
+            continue
+        choice = choices[0]
+        if choice.get("index", 0) != 0:
+            raise IncompleteStreamError("Unexpected index")
+        content = (choice.get("delta") or {}).get("content")
+        if content is not None and not isinstance(content, str):
+            raise IncompleteStreamError("Invalid content")
+        if content:
+            if finish is not None:
+                raise IncompleteStreamError("Content after finish")
+            parts.append(content)
+        reason = choice.get("finish_reason")
+        if reason is not None:
+            if finish is not None and finish != reason:
+                raise IncompleteStreamError("Conflicting finish reasons")
+            finish = reason
+    raise IncompleteStreamError("Missing end marker")
+
+
 def query(job: Record, key: str) -> Record:
     base_url = job["endpoint"].removesuffix("/chat/completions")
     with httpx.Client(timeout=180, follow_redirects=False) as transport:
         client = openai.OpenAI(
             api_key=key, base_url=base_url, max_retries=0, http_client=transport, timeout=180
         )
+        if job["request"].get("stream"):
+            with client.chat.completions.with_streaming_response.create(
+                **job["request"]
+            ) as response:
+                print("Stream opened", flush=True)
+                return assemble(response.iter_lines())
         # Keep the provider's JSON, including extra fields and its model identifier.
         raw = client.chat.completions.with_raw_response.create(**job["request"])
         result: Record = raw.http_response.json()
@@ -212,8 +294,10 @@ def collect(
             openai_version=openai.__version__,
             httpx_version=httpx.__version__,
         )
+        started = monotonic()
         try:
             response = query(job, key)
+            record["elapsed_s"] = round(monotonic() - started, 3)
             record["response"] = response
             record["parsed"] = parse(response)
         except (
@@ -227,6 +311,7 @@ def collect(
             AttributeError,
         ) as err:
             info = failure_info(err, record.get("response"))
+            info["elapsed_s"] = round(monotonic() - started, 3)
             record.update(info)
             append(path.with_suffix(".failed.jsonl"), record)
             raise SystemExit(f"Stopped. {encode(info)}") from None
@@ -286,6 +371,7 @@ def live(
                 temperature=cfg.temperature,
                 seeds=cfg.seeds,
                 max_tokens=cfg.max_tokens,
+                stream=cfg.stream,
                 config=str(config),
                 openai_version=openai.__version__,
                 httpx_version=httpx.__version__,
@@ -318,6 +404,7 @@ def main() -> None:
     cli.add_argument("--limit", type=int, help="Maximum new requests for this collection run")
     cli.add_argument("--series-tokens", type=int, help="Isolate a series with this token limit")
     cli.add_argument("--only", metavar="ID:SEED", help="Collect just one specific pending job")
+    cli.add_argument("--stream", action="store_true", help="Use a separate streaming series")
     args = cli.parse_args()
     if args.series_tokens is not None and args.series_tokens < 1:
         cli.error("--series-tokens requires a positive integer")
@@ -327,6 +414,8 @@ def main() -> None:
         cli.error("--limit requires collect and a positive integer")
     settings = Settings()
     cfg = Protocol.model_validate_json(args.config.read_bytes())
+    if args.stream:
+        cfg = cfg.model_copy(update={"stream": True})
     folder, cfg = series_inputs(settings.data_dir / "pilot", cfg, args.series_tokens)
     print("Series", folder, "max_tokens", cfg.max_tokens)
     jobs = plan(folder, cfg)
