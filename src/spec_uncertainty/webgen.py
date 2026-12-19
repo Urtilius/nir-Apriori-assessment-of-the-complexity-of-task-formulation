@@ -138,6 +138,35 @@ def remaining(path: Path, jobs: list[Record]) -> list[Record]:
     return list(pending.values())
 
 
+def series_inputs(root: Path, cfg: Protocol, tokens: int | None) -> tuple[Path, Protocol]:
+    """Freeze source inputs in a separate directory without copying results."""
+    if tokens is None:
+        return root, cfg
+    if tokens < 1:
+        raise ValueError("Token limit must be positive")
+    folder = root / f"series-{tokens}"
+    folder.mkdir(exist_ok=True)
+    for name in ("tasks.json", "manual.json"):
+        source = (root / name).read_bytes()
+        dest = folder / name
+        if dest.exists():
+            if dest.read_bytes() != source:
+                raise ValueError(f"{name} differs from the original series snapshot")
+        else:
+            with dest.open("xb") as out:
+                out.write(source)
+    return folder, cfg.model_copy(update={"max_tokens": tokens})
+
+
+def select_pending(
+    path: Path, jobs: list[Record], limit: int | None, only: str | None
+) -> list[Record]:
+    pending = remaining(path, jobs)
+    if only is None:
+        return pending[:limit]
+    return [j for j in pending if f"{j['id']}:{j['seed']}" == only]
+
+
 def query(job: Record, key: str) -> Record:
     base_url = job["endpoint"].removesuffix("/chat/completions")
     with httpx.Client(timeout=180, follow_redirects=False) as transport:
@@ -171,8 +200,9 @@ def collect(
     run_id: str,
     commit: str,
     limit: int | None = None,
+    only: str | None = None,
 ) -> None:
-    for job in remaining(path, jobs)[:limit]:
+    for job in select_pending(path, jobs, limit, only):
         print(job["id"], "seed", job["seed"], flush=True)
         record = dict(
             job,
@@ -212,6 +242,7 @@ def live(
     jobs: list[Record],
     pr: int,
     limit: int | None = None,
+    only: str | None = None,
 ) -> None:
     import mlflow
 
@@ -219,7 +250,11 @@ def live(
     if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=normal"]):
         raise SystemExit("Use a clean committed checkout for collection.")
     print(cfg.endpoint, cfg.model, "temperature", cfg.temperature, "max_tokens", cfg.max_tokens)
-    print("Maximum requests this run:", len(remaining(path, jobs)[:limit]))
+    selected = select_pending(path, jobs, limit, only)
+    if not selected:
+        print("No selected requests pending.")
+        return
+    print("Maximum requests this run:", len(selected))
     if input("Requests can incur charges. Type yes to proceed: ") != "yes":
         return
     with warnings.catch_warnings():
@@ -254,16 +289,19 @@ def live(
                 config=str(config),
                 openai_version=openai.__version__,
                 httpx_version=httpx.__version__,
-                request_limit=limit if limit is not None else "all",
+                request_limit=limit if limit is not None else len(selected),
+                selected_job=only or "all_pending",
+                series=path.parent.parent.name,
                 protocol_sha256=sha(encode(jobs).encode()),
             )
         )
         mlflow.log_artifact(str(config))
+        mlflow.log_dict(cfg.model_dump(), "effective-config.json")
         mlflow.log_dict(Interpretation.model_json_schema(), "schema.json")
         before = len(remaining(path, jobs))
         print("MLflow", run.info.run_id)
         try:
-            collect(path, jobs, key, str(run.info.run_id), commit, limit)
+            collect(path, jobs, key, str(run.info.run_id), commit, limit, only)
         finally:
             after = len(remaining(path, jobs))
             print(cfg.model, "valid", len(jobs) - after, "pending", after)
@@ -278,13 +316,22 @@ def main() -> None:
     cli.add_argument("--config", type=Path, default=Path("configs/webgen-qwen.json"))
     cli.add_argument("--pr", type=int)
     cli.add_argument("--limit", type=int, help="Maximum new requests for this collection run")
+    cli.add_argument("--series-tokens", type=int, help="Isolate a series with this token limit")
+    cli.add_argument("--only", metavar="ID:SEED", help="Collect just one specific pending job")
     args = cli.parse_args()
+    if args.series_tokens is not None and args.series_tokens < 1:
+        cli.error("--series-tokens requires a positive integer")
+    if args.only is not None and (args.step != "collect" or args.limit is not None):
+        cli.error("--only requires collect without --limit")
     if args.limit is not None and (args.step != "collect" or args.limit < 1):
         cli.error("--limit requires collect and a positive integer")
     settings = Settings()
     cfg = Protocol.model_validate_json(args.config.read_bytes())
-    folder = settings.data_dir / "pilot"
+    folder, cfg = series_inputs(settings.data_dir / "pilot", cfg, args.series_tokens)
+    print("Series", folder, "max_tokens", cfg.max_tokens)
     jobs = plan(folder, cfg)
+    if args.only is not None and args.only not in {f"{j['id']}:{j['seed']}" for j in jobs}:
+        cli.error("Unknown ID:SEED")
     path = folder / "runs" / f"{cfg.family}.jsonl"
     left = remaining(path, jobs)
     print(cfg.model, "valid", len(jobs) - len(left), "pending", len(left))
@@ -295,13 +342,16 @@ def main() -> None:
     elif args.step == "verify" and left:
         raise SystemExit("Incomplete series")
     elif args.step == "collect" and left:
+        if not select_pending(path, jobs, args.limit, args.only):
+            print("Selected request already complete.")
+            return
         if not args.pr or args.pr < 1:
             cli.error("Supply the experiment PR number with --pr")
         path.parent.mkdir(exist_ok=True)
         lock = path.with_suffix(".lock")
         lock.touch(exist_ok=False)
         try:
-            live(settings, cfg, args.config, path, jobs, args.pr, args.limit)
+            live(settings, cfg, args.config, path, jobs, args.pr, args.limit, args.only)
         finally:
             lock.unlink(missing_ok=True)
 

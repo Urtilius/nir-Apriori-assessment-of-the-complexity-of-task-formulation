@@ -135,3 +135,48 @@ def test_sdk_error_no_retry_or_secret(
     assert json.loads(log)["http_status"] == status
     assert "offline-test" not in log + str(exc.value)
     assert str(status) in str(exc.value)
+
+
+def test_isolated_series_and_targeted_resume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    jobs: list[w.Record],
+) -> None:
+    base = w.Protocol.model_validate_json((CONFIG / "webgen-qwen.json").read_bytes())
+    original = tmp_path / "runs" / "qwen.jsonl"
+    original.parent.mkdir()
+    mock = Mock(return_value=reply())
+    monkeypatch.setattr(w, "query", mock)
+    w.collect(original, jobs, "stub", "initial", "test", 9)
+    failed = original.with_suffix(".failed.jsonl")
+    w.append(failed, dict(jobs[9], finish_reason="length"))
+    snapshot = (original.read_bytes(), failed.read_bytes())
+    folder, cfg = w.series_inputs(tmp_path, base, 8192)
+    assert w.series_inputs(tmp_path, base, None) == (tmp_path, base)
+    new_jobs = w.plan(folder, cfg)
+    assert len(new_jobs) == 15
+    for old, new in zip(jobs, new_jobs, strict=True):
+        assert new == old | {"request": old["request"] | {"max_tokens": 8192}}
+    path = folder / "runs" / "qwen.jsonl"
+    assert not path.parent.exists()
+    path.parent.mkdir()
+    mock.reset_mock()
+    w.collect(path, new_jobs, "stub", "target", "test", only="000039:5")
+    w.collect(path, new_jobs, "stub", "target", "test", only="000039:5")
+    mock.assert_called_once_with(new_jobs[9], "stub")
+    assert len(w.remaining(path, new_jobs)) == 14
+    w.collect(path, new_jobs, "stub", "rest", "test")
+    assert len(w.remaining(path, new_jobs)) == 0
+    assert mock.call_count == 15
+    assert snapshot == (original.read_bytes(), failed.read_bytes())
+    assert len(w.remaining(original, jobs)) == 6
+
+
+def test_series_input_drift(tmp_path: Path, jobs: list[w.Record]) -> None:
+    cfg = w.Protocol.model_validate_json((CONFIG / "webgen-qwen.json").read_bytes())
+    folder, _ = w.series_inputs(tmp_path, cfg, 8192)
+    frozen = (folder / "manual.json").read_bytes()
+    (tmp_path / "manual.json").write_bytes(b"[]")
+    with pytest.raises(ValueError, match="manual.json"):
+        w.series_inputs(tmp_path, cfg, 8192)
+    assert (folder / "manual.json").read_bytes() == frozen
