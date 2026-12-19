@@ -1,8 +1,10 @@
 """Offline regression tests. No API credentials, benchmark data or external requests."""
 
+import json
 from pathlib import Path
 from unittest.mock import Mock
 
+import httpx
 import pytest
 
 from spec_uncertainty import webgen as w
@@ -88,3 +90,48 @@ def test_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, jobs: list[w.Re
     out.write_bytes(out.read_bytes() * 2)
     with pytest.raises(ValueError):
         w.remaining(out, jobs)
+
+
+def test_sdk_limit_and_resume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    jobs: list[w.Record],
+) -> None:
+    sent: list[w.Record] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert str(request.url) == jobs[0]["endpoint"]
+        assert request.headers["authorization"] == "Bearer offline-test"
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={**reply(), "provider_field": "kept"})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda self, req: respond(req))
+    path = tmp_path / "runs.jsonl"
+    w.collect(path, jobs, "offline-test", "run-1", "test", limit=1)
+    assert sent == [jobs[0]["request"]]
+    assert len(w.remaining(path, jobs)) == 14
+    w.collect(path, jobs, "offline-test", "run-2", "test")
+    assert sent == [job["request"] for job in jobs]
+    assert not w.remaining(path, jobs)
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert [r["run_id"] for r in rows] == ["run-1"] + ["run-2"] * 14
+    assert all(r["response"]["provider_field"] == "kept" for r in rows)
+    assert "offline-test" not in path.read_text()
+
+
+@pytest.mark.parametrize("status", [403, 429, 503])
+def test_sdk_error_no_retry_or_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, jobs: list[w.Record], status: int
+) -> None:
+    handler = Mock(return_value=httpx.Response(status, json={"error": {"message": "offline-test"}}))
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handler)
+    path = tmp_path / "out.jsonl"
+    with pytest.raises(SystemExit) as exc:
+        w.collect(path, jobs, "offline-test", "run-1", "test", limit=1)
+    assert handler.call_count == 1
+    assert not path.exists()
+    log = path.with_suffix(".failed.jsonl").read_text()
+    assert json.loads(log)["http_status"] == status
+    assert "offline-test" not in log + str(exc.value)
+    assert str(status) in str(exc.value)

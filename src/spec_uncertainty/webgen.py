@@ -8,11 +8,13 @@ import hashlib
 import json
 import os
 import subprocess
-import urllib.request
+import warnings
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+import httpx
+import openai
 from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from spec_uncertainty.config import Settings
@@ -136,42 +138,80 @@ def remaining(path: Path, jobs: list[Record]) -> list[Record]:
     return list(pending.values())
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-
 def query(job: Record, key: str) -> Record:
-    request = urllib.request.Request(
-        job["endpoint"],
-        data=encode(job["request"]).encode(),
-        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
-    )
-    with urllib.request.build_opener(NoRedirect()).open(request, timeout=180) as response:
-        result: Record = json.load(response)
-    return result
+    base_url = job["endpoint"].removesuffix("/chat/completions")
+    with httpx.Client(timeout=180, follow_redirects=False) as transport:
+        client = openai.OpenAI(
+            api_key=key, base_url=base_url, max_retries=0, http_client=transport, timeout=180
+        )
+        # Keep the provider's JSON, including extra fields and its model identifier.
+        raw = client.chat.completions.with_raw_response.create(**job["request"])
+        result: Record = raw.http_response.json()
+        return result
 
 
-def collect(path: Path, jobs: list[Record], key: str, run_id: str, commit: str) -> None:
-    for job in remaining(path, jobs):
+def failure_info(err: Exception, response: Any) -> Record:
+    # Do not log SDK exception text, headers or HTTP error bodies that might echo a key.
+    info: Record = {"error": type(err).__name__, "http_status": None}
+    if isinstance(err, openai.APIStatusError):
+        info["http_status"] = err.status_code
+    elif isinstance(response, dict):
+        choices = response.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            reason = choices[0].get("finish_reason")
+            if reason in ("length", "stop", "content_filter", "tool_calls"):
+                info["finish_reason"] = reason
+    return info
+
+
+def collect(
+    path: Path,
+    jobs: list[Record],
+    key: str,
+    run_id: str,
+    commit: str,
+    limit: int | None = None,
+) -> None:
+    for job in remaining(path, jobs)[:limit]:
         print(job["id"], "seed", job["seed"], flush=True)
-        record = dict(job, run_id=run_id, commit=commit, timestamp=datetime.now(UTC).isoformat())
+        record = dict(
+            job,
+            run_id=run_id,
+            commit=commit,
+            timestamp=datetime.now(UTC).isoformat(),
+            openai_version=openai.__version__,
+            httpx_version=httpx.__version__,
+        )
         try:
             response = query(job, key)
             record["response"] = response
             record["parsed"] = parse(response)
-        except (ValueError, KeyError, TypeError, IndexError, OSError, AttributeError) as err:
-            record.pop("parsed", None)
-            record["error"] = type(err).__name__
-            record["http_status"] = getattr(err, "code", None)
+        except (
+            openai.APIError,
+            httpx.HTTPError,
+            ValueError,
+            KeyError,
+            TypeError,
+            IndexError,
+            OSError,
+            AttributeError,
+        ) as err:
+            info = failure_info(err, record.get("response"))
+            record.update(info)
             append(path.with_suffix(".failed.jsonl"), record)
-            raise SystemExit("Stopped. Inspect the failed log before restarting.") from None
+            raise SystemExit(f"Stopped. {encode(info)}") from None
         append(path, record)
         remaining(path, jobs)
 
 
 def live(
-    settings: Settings, cfg: Protocol, config: Path, path: Path, jobs: list[Record], pr: int
+    settings: Settings,
+    cfg: Protocol,
+    config: Path,
+    path: Path,
+    jobs: list[Record],
+    pr: int,
+    limit: int | None = None,
 ) -> None:
     import mlflow
 
@@ -179,10 +219,13 @@ def live(
     if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=normal"]):
         raise SystemExit("Use a clean committed checkout for collection.")
     print(cfg.endpoint, cfg.model, "temperature", cfg.temperature, "max_tokens", cfg.max_tokens)
+    print("Maximum requests this run:", len(remaining(path, jobs)[:limit]))
     if input("Requests can incur charges. Type yes to proceed: ") != "yes":
         return
-    key = os.getenv("LITELLM_API_KEY") or getpass.getpass("LITELLM_API_KEY: ")
-    if not key.strip():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        key = (os.getenv("LITELLM_API_KEY") or getpass.getpass("LITELLM_API_KEY: ")).strip()
+    if not key:
         raise SystemExit("Missing key")
     branch = subprocess.check_output(["git", "branch", "--show-current"], text=True).strip()
     mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
@@ -209,6 +252,9 @@ def live(
                 seeds=cfg.seeds,
                 max_tokens=cfg.max_tokens,
                 config=str(config),
+                openai_version=openai.__version__,
+                httpx_version=httpx.__version__,
+                request_limit=limit if limit is not None else "all",
                 protocol_sha256=sha(encode(jobs).encode()),
             )
         )
@@ -217,9 +263,10 @@ def live(
         before = len(remaining(path, jobs))
         print("MLflow", run.info.run_id)
         try:
-            collect(path, jobs, key, str(run.info.run_id), commit)
+            collect(path, jobs, key, str(run.info.run_id), commit, limit)
         finally:
             after = len(remaining(path, jobs))
+            print(cfg.model, "valid", len(jobs) - after, "pending", after)
             mlflow.log_metrics(
                 dict(valid_this_run=before - after, valid_total=len(jobs) - after, remaining=after)
             )
@@ -230,7 +277,10 @@ def main() -> None:
     cli.add_argument("step", choices=["plan", "collect", "verify"])
     cli.add_argument("--config", type=Path, default=Path("configs/webgen-qwen.json"))
     cli.add_argument("--pr", type=int)
+    cli.add_argument("--limit", type=int, help="Maximum new requests for this collection run")
     args = cli.parse_args()
+    if args.limit is not None and (args.step != "collect" or args.limit < 1):
+        cli.error("--limit requires collect and a positive integer")
     settings = Settings()
     cfg = Protocol.model_validate_json(args.config.read_bytes())
     folder = settings.data_dir / "pilot"
@@ -251,7 +301,7 @@ def main() -> None:
         lock = path.with_suffix(".lock")
         lock.touch(exist_ok=False)
         try:
-            live(settings, cfg, args.config, path, jobs, args.pr)
+            live(settings, cfg, args.config, path, jobs, args.pr, args.limit)
         finally:
             lock.unlink(missing_ok=True)
 
