@@ -8,8 +8,8 @@ This file wins on conflict. Skills are in `.agents/skills/` (links into `.agents
 ## Project
 
 Semester research project (NIR). Python >= 3.12, uv, MLflow with a local SQLite store by default.
-Package `src/nir_project/` (rename once with `make rename NAME=<package>`). Experiments run as
-scripts: `uv run python -m nir_project --config configs/<name>.yaml`.
+Package `src/spec_uncertainty/`. Experiments run as
+scripts: `uv run python -m spec_uncertainty --config configs/<name>.yaml`.
 
 ## Commands
 

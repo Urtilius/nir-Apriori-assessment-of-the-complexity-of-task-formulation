@@ -1,85 +1,73 @@
-# <Project name>
+# A priori assessment of task complexity for automatic software generation
 
 [Русская версия](README.ru.md)
 
-Semester research project (NIR) around the mas-science project. The repository was created from a [template](https://github.com/AnatolyPershinov/nir-mas-template) built on the [lab template](https://github.com/Industrial-AI-Research-Lab/nir-project-template). Replace this paragraph with the purpose of the project: the question, the data, the expected result.
+Which implementation choices can a model overlook when reading a software specification?
+Two interpretations may list the same functions yet disagree about what happens after a user action.
+This project investigates whether comparing individual decisions reveals such differences
+before any application code is generated.
 
-## Why this template
+**Status.** The package, automated checks and local MLflow smoke test are available.
+The research experiment described below is planned. The smoke test uses synthetic regression
+data. Its mean squared error (MSE) only verifies the example pipeline.
 
-The template makes the work run, from day one, the way it will later be reviewed and defended.
-It does four things.
+## Run the checks
 
-- **The work is visible.** A semester project is assessed by the repository, not by what is said at a meeting: pull requests show what was done and why, the commit history shows that the work went on steadily. The PR template, the experiment form and the decision log are already in `.github/` and `docs/`.
-- **The result can be repeated.** Every number in the report leads to an MLflow run, and the run to a commit, a config and a seed. `uv.lock` pins the environment, and the supervisor runs the project from a clean clone with the commands in this README. Reproducibility is a requirement, and it cannot be added at the end of the semester: either it is kept from the start or it does not exist.
-- **Mistakes are caught before review.** One command, `make check`, runs before every commit, in CI and in the LLM assistant's hook. Secrets, large files, failing tests and wrong branch names are stopped by a machine, so review time goes to the substance.
-- **Nothing to set up.** The layout, the linter, type checks, tests, CI and the rules for LLM assistants are assembled and tested. The week that setup would take stays for research.
-
-The template does not set the topic, the architecture or the method: that is your work. It is the same for every student of the project, so the supervisor opens any repository and knows where things are.
-
-## First run after "Use this template"
-
-Do this once, in the first week. Remove this section and "Why this template" in your first pull request: your README keeps the description of your project.
-
-1. Create the repository from the template in your personal account: the **Use this template** button, name `nir-<topic>`. A public repository is recommended: only there GitHub enforces `main` protection and automatic review requests for free.
-2. Clone with submodules: `git clone --recurse-submodules git@github.com:<you>/<repository>.git`. If `.agents/overlay` is empty, run `git submodule update --init`.
-3. Create the branch `chore/project-setup` and rename the package: `make rename NAME=<your_package>`, then `uv lock`.
-4. Set up the environment with the commands from "Quick start" and make sure `make check` passes.
-5. Give the supervisor access: Settings → Collaborators → `AnatolyPershinov`, Write permission. He is already listed in `.github/CODEOWNERS`.
-6. Open the first pull request `chore: set up the project`: the package rename and the project description in this README.
-
-How to work from then on: [git and GitHub rules](docs/git-workflow.ru.md) (in Russian). Read them before the first commit.
-
-## Quick start
+Use Python 3.12, Git, uv and GNU Make. Run these commands from a new checkout.
 
 ```bash
-cp .env.example .env          # fill in the keys; .env is ignored
-uv sync                       # installs the package and the dev tools from uv.lock
-uvx pre-commit install        # gitleaks, large files, make check before every commit
-make check                    # ruff, mypy, pytest
-make run                      # one experiment: configs/smoke.yaml -> an MLflow run
-make mlflow                   # MLflow UI over the local mlflow.db
+git clone --recurse-submodules https://github.com/Urtilius/nir-Apriori-assessment-of-the-complexity-of-task-formulation.git
+cd nir-Apriori-assessment-of-the-complexity-of-task-formulation
+uv sync --locked
+uv run pre-commit install
+uv lock --check
+make check
 ```
 
-## Layout
+For an existing checkout, run `git submodule update --init --recursive` before syncing.
+The checks cover formatting, linting, static types and tests. They require no API key or benchmark.
 
-```
-src/<package>/       code that is imported and tested: config.py, pipeline.py, __main__.py
-tests/               smoke test: the pipeline on a tiny input
-configs/             experiment configs (YAML)
-notebooks/           exploration; outputs may stay as a report of a result
-docs/adr/            decision log, one file per decision
-docs/meetings/       meeting records
-docs/reading-log.md  papers read
-data/                ignored; how to fetch the data is described below
-results/             tables and figures exported from code
-.github/             PR template, issue form for experiments, CODEOWNERS, CI
+## Verify the local pipeline
+
+Run `make run` from a committed checkout. It executes the following command and prints the MLflow
+run ID and MSE.
+
+```bash
+uv run python -m spec_uncertainty --config configs/smoke.yaml
 ```
 
-## Data
+Run `make mlflow` to inspect the default local store (`mlflow.db`). The smoke run records
+the seed, commit, configuration and metric. For custom settings, see [.env.example](.env.example).
+Keep local overrides in an ignored file named `.env`. Existing settings take precedence over defaults.
 
-Data is not committed, open benchmarks included. Where the data lives and how to fetch it: <fill in>.
+## Planned pilot
 
-## Experiments
+1. Select the shortest, median and longest English instructions from the
+   [WebGen-Bench test split](https://github.com/mnluzimu/WebGen-Bench/blob/c89e0743438e458d617cebaf7a682e0e66e41049/data/test.jsonl).
+   Sort by whitespace-delimited word count, then by the original string ID.
+2. Before model calls, record each human-identified decision, its source phrase, alternatives,
+   ambiguity or omission, and time per task. Record any use of translations and prior exposure.
+3. Collect five independent interpretations per task and model with a fixed prompt and schema
+   covering entities, functions, screens and assumptions. Keep the original English input.
+4. Compare pairwise Jaccard distances before and after normalizing function names.
+   For each decision, measure entropy among expressed choices and report coverage separately.
+   If no answer states a choice, entropy is undefined.
+5. Check whether grouping decisions by their observable effects reduces false merges.
+   Track false splits and missed choices too. Agreement alone cannot establish correctness.
 
-Every run is recorded in MLflow (`MLFLOW_TRACKING_URI` in `.env`, the local `mlflow.db` by default). A results row is commit, config path, seed, run id, metrics.
+The pilot measures interpretation variability. Assessing actual generation failures will require
+independent evidence about the behavior of generated software.
 
-| commit | config | seed | run id | mse |
-|---|---|---|---|---|
+## Data and reproducibility
 
-## Checks
+Download the linked test split as `data/test.jsonl` for the pilot. Keep source data, annotations,
+raw responses and credentials outside Git. Proposed result rows in `results/` will link each metric
+to a commit, configuration path, seed and MLflow run ID. Track each experiment in a GitHub issue.
+See the [Git workflow](docs/git-workflow.ru.md) and [reading log](docs/reading-log.md).
 
-`make check` runs from three places: pre-commit on your machine, CI on every PR, the agent hook. Branch `<type>/<short-description>`, PR title `<type>: ...`; the types are feat, fix, refactor, docs, test, chore, exp. Details: [git and GitHub rules](docs/git-workflow.ru.md).
+## Tools and license
 
-## LLM assistants
-
-Which agents you use and for what: <fill in>. Their instructions: [AGENTS.md](AGENTS.md); the shared lab rules are already connected as the submodule `.agents/overlay` pinned to v0.1.0 ([nir-agent-overlay](https://github.com/Industrial-AI-Research-Lab/nir-agent-overlay)); `make overlay OVERLAY_VERSION=<tag>` connects another version. You are responsible for code written with an agent.
-
-Claude Code and Codex are both wired up: Claude reads `CLAUDE.md`, `.claude/rules/`, `.claude/skills/` and the hook in `.claude/settings.json`; Codex reads `AGENTS.md`, `.agents/skills/` and the hook in `.codex/hooks.json` (trust the project in Codex once, so its `.codex/` layer loads). The skill folders are links into the overlay, so both tools see the same skills. Any other assistant that reads `AGENTS.md` gets the rules by the pointer in its first lines.
-
-## Guides
-
-[Practice guides](https://github.com/Industrial-AI-Research-Lab/project-implementation-manual/blob/feat/practice-guides/nir-requirements/recommendations/README.md) of the lab manual: papers, repository and code, task tracking, agent artifacts.
-
-## Licence
-
-The template is MIT. Choose the licence of your own code and replace LICENSE if needed.
+ChatGPT and Codex assist with translation, code, tests and documentation. The researcher reviews
+the outputs and records how each tool was used. See [assistant instructions](AGENTS.md).
+The project uses the [lab template](https://github.com/AnatolyPershinov/nir-mas-template).
+See [LICENSE](LICENSE) for license terms.

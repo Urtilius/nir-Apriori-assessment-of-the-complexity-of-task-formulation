@@ -1,7 +1,7 @@
 [project]
-name = "nir-project"
+name = "spec-uncertainty"
 version = "0.1.0"
-description = "Template for a semester research project (NIR)"
+description = "A priori assessment of uncertainty in software requirements"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
@@ -27,7 +27,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/nir_project"]
+packages = ["src/spec_uncertainty"]
 
 [tool.ruff]
 line-length = 100
