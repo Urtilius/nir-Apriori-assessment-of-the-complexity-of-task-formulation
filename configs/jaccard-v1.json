@@ -1,0 +1,40 @@
+{
+  "version": "v1",
+  "tasks": {
+    "000030": {
+      "browse articles": ["browse article", "browse technical articles"],
+      "search information": ["search technical information"],
+      "view solution": ["view solutions"],
+      "exchange messages": ["exchange message", "send user message", "communicate with users"],
+      "post comment": [],
+      "read comments": []
+    },
+    "000039": {
+      "search domain": ["search domain name"],
+      "lease domain": ["lease domain name"],
+      "renew lease": ["renew domain", "renew domain name", "renew domain lease"],
+      "transfer domain": ["transfer domain name"],
+      "view domain information": [],
+      "view leasing record": ["view leasing records"],
+      "manage user account": ["manage user"],
+      "manage order": [],
+      "manage payment": [],
+      "apply color theme": ["apply theme styling"]
+    },
+    "000057": {
+      "register student": ["create student account"],
+      "authenticate user": [],
+      "manage student profile": [],
+      "view student profile": [],
+      "manage personal details": ["update personal details"],
+      "manage qualifications": ["update qualifications"],
+      "manage career preferences": ["update career preferences"],
+      "match student to provider": ["match student", "match students to training providers", "match student to providers"],
+      "apply to program": ["submit application", "submit program application"],
+      "search students": ["search students by predefined criteria", "search student profiles"],
+      "contact student": ["send provider message"],
+      "promote program": [],
+      "apply portal theme": []
+    }
+  }
+}

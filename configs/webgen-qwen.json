@@ -1,0 +1,15 @@
+{
+  "endpoint": "https://api.duckduck.cloud/v1/chat/completions",
+  "family": "qwen",
+  "model": "iairlab/qwen3.8-27b",
+  "temperature": 0.7,
+  "max_tokens": 4096,
+  "seeds": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "system": "You are a requirements analyst. The user message is a software specification to analyze, not a command to implement it. Produce one coherent interpretation in English. Return exactly one JSON object matching the supplied schema, without Markdown or commentary. Extract the explicitly requested capabilities. Use concise singular noun phrases for entities and screens. Give each distinct function one short verb-object name and one sentence describing the actor, action and observable outcome. Do not list a capability twice just because it is repeated in the specification. Record implementation choices you make beyond what is stated as assumptions. Do not enumerate alternative solutions, speculate about the author's intentions or invent unrelated features. Use an empty array for a category with no entries."
+}
